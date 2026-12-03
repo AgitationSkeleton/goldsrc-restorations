@@ -8,6 +8,7 @@
  *   flashlight  DMC               (HL code present, no impulse 100 / no suit)
  *   longjump    TFC               (item_longjump spawns but does nothing)
  *   hlitems     DMC               (HL map weapons/ammo/items -> DMC equivalents)
+ *   autohop     HLDM, DMC, TFC    (hold jump to bunny-hop, using the game's own jump)
  *
  * Each feature is "auto" by default: it only switches on in the games that
  * lack it. Everything is done on the server with the engine's own hulls,
@@ -21,22 +22,22 @@
 #include <fakemeta>
 
 #define PLUGIN  "GoldSrc Restorations"
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 #define AUTHOR  "AgitationSkeleton"
 
 enum { GAME_OTHER = 0, GAME_HL, GAME_TFC, GAME_DMC, GAME_RICO, GAME_SVEN };
-enum { F_JUMP = 0, F_DUCK, F_LADDER, F_FLASH, F_LJ, F_HLITEMS, F_COUNT };
+enum { F_JUMP = 0, F_DUCK, F_LADDER, F_FLASH, F_LJ, F_HLITEMS, F_AUTOHOP, F_COUNT };
 
-new const FEAT_CVAR[F_COUNT][] = { "rs_jump", "rs_duck", "rs_ladders", "rs_flashlight", "rs_longjump", "rs_hlitems" };
+new const FEAT_CVAR[F_COUNT][] = { "rs_jump", "rs_duck", "rs_ladders", "rs_flashlight", "rs_longjump", "rs_hlitems", "rs_autohop" };
 // auto table: which games are missing which feature
 new const bool:AUTO_ON[6][F_COUNT] =
 {
-	{ false, false, false, false, false, false },   // other
-	{ false, false, false, false, false, false },   // Half-Life DM (all native)
-	{ false, false, false, false, true,  false },   // TFC
-	{ false, true,  true,  true,  false, true  },   // DMC (+ HL map items -> DMC items)
-	{ true,  true,  false, false, false, false },   // Ricochet
-	{ false, false, false, false, false, false }    // Sven Co-op (all native)
+	{ false, false, false, false, false, false, false },   // other
+	{ false, false, false, false, false, false, true  },   // Half-Life DM (+ autohop)
+	{ false, false, false, false, true,  false, true  },   // TFC (+ autohop)
+	{ false, true,  true,  true,  false, true,  true  },   // DMC (+ HL map items, autohop)
+	{ true,  true,  false, false, false, false, false },   // Ricochet
+	{ false, false, false, false, false, false, false }    // Sven Co-op (all native)
 };
 
 // --- Half-Life constants (pm_shared.c / player.cpp) ---
@@ -97,6 +98,7 @@ new pc_lad_speed, pc_lad_jumpoff, pc_lad_textures, pc_lad_match;
 new pc_fl_drain, pc_fl_drain_time, pc_fl_charge_time, pc_fl_hud;
 new pc_lj_speed, pc_lj_height, pc_lj_punch, pc_lj_respawn, pc_lj_voice, pc_lj_keep;
 new pc_debug;
+new pc_ah_cap, pc_ah_sound, pc_hl_mixed;
 
 // --- state ---
 new g_iGame;
@@ -108,6 +110,8 @@ new g_cmdButtons[33];
 new g_cmdMsec[33];
 new g_simButtons[33];
 new Float:g_simUntil[33];
+new Float:g_simYaw[33];
+new bool:g_simHasYaw[33];
 
 // duck emulation
 new bool:g_inDuck[33];
@@ -115,12 +119,16 @@ new Float:g_duckTime[33];     // ms, counts down like pmove->flDuckTime
 new Float:g_standView[33];
 new Float:g_standMax[33];
 new bool:g_capped[33];
+new Float:g_viewEaseStart[33];
+new Float:g_viewEaseFrom[33];
 
 // jump / longjump
 new bool:g_ljPending[33];
 new Float:g_ljUntil[33];
 new bool:g_hasLJ[33];
 new Float:g_swimTime[33];
+new bool:g_ahArmed[33];
+new bool:g_ahWasGround[33];
 
 // ladders
 new g_ladders[64];
@@ -128,6 +136,10 @@ new g_numLadders;
 new bool:g_ladderFly[33];
 new bool:g_texLadders;                 // this map has ladder-textured brushes
 new Float:g_ladNormal[33][3];
+// ladder-textured brush entities found at map start, used as HL-style volumes
+new g_texLadEnt[32];
+new Float:g_texLadN[32][3];
+new g_numTexLad;
 
 // flashlight
 new g_battery[33];
@@ -140,6 +152,9 @@ new g_msgFlashlight, g_msgFlashBat;
 new g_mapFrom[MAX_MAP][32], g_mapTo[MAX_MAP][32], g_mapFlags[MAX_MAP];
 new g_numMap;
 new g_hlConverted;
+#define MAX_HLPEND 256
+new g_pendMap[MAX_HLPEND], Float:g_pendO[MAX_HLPEND][3], Float:g_pendA[MAX_HLPEND][3];
+new g_numPend, g_nativeItems;
 
 // materials.txt (texture name -> type char)
 new Trie:g_tMaterials;
@@ -160,7 +175,7 @@ public plugin_precache()
 
 	pc_duck_time      = register_cvar("rs_duck_time",        "0.4");   // TIME_TO_DUCK
 	pc_duck_view      = register_cvar("rs_duck_view",        "12");    // VEC_DUCK_VIEW
-	pc_duck_mult      = register_cvar("rs_duck_speed_mult",  "0.333"); // PLAYER_DUCKING_MULTIPLIER
+	pc_duck_mult      = register_cvar("rs_duck_speed_mult",  "1");     // HL is 0.333, but clients can't predict it (rubber-banding)
 	pc_duck_input     = register_cvar("rs_duck_input_speed", "400");   // cl_forwardspeed the cap is based on
 
 	pc_lad_speed      = register_cvar("rs_ladder_speed",     "200");   // MAX_CLIMB_SPEED
@@ -181,6 +196,9 @@ public plugin_precache()
 	pc_lj_keep        = register_cvar("rs_longjump_keep",    "0");     // 1 = keep module after death
 
 	pc_debug          = register_cvar("rs_debug",            "0");
+	pc_ah_cap         = register_cvar("rs_autohop_speedcap", "-1");    // -1 auto (HLDM 1, others 0) | 1 HL bunny-hop cap | 0 no cap
+	pc_ah_sound       = register_cvar("rs_autohop_selfsound","1");     // let the hopper hear their own auto-jumps
+	pc_hl_mixed       = register_cvar("rs_hlitems_mixed",    "0");     // 1 = also convert HL leftovers on maps that have the game's own items
 
 	new mod[32];
 	get_modname(mod, charsmax(mod));
@@ -253,6 +271,7 @@ public plugin_cfg()
 		while ((ent = engfunc(EngFunc_FindEntityByString, ent, "classname", "func_ladder")) > 0 && g_numLadders < sizeof g_ladders)
 			g_ladders[g_numLadders++] = ent;
 		g_texLadders = get_pcvar_num(pc_lad_textures) != 0 && map_has_ladder_texture();
+		if (g_texLadders) discover_texture_ladders();
 	}
 	log_amx("[restorations] game=%d jump=%d duck=%d ladders=%d(func_ladder=%d textured=%d) flashlight=%d longjump=%d",
 		g_iGame, g_on[F_JUMP], g_on[F_DUCK], g_on[F_LADDER], g_numLadders, g_texLadders, g_on[F_FLASH], g_on[F_LJ]);
@@ -274,10 +293,14 @@ load_config()
 		if (f)
 		{
 			fputs(f, "// GoldSrc Restorations - read at every map start. -1 = auto (on only where the game lacks it)^n");
-			fputs(f, "rs_jump ^"-1^"^nrs_duck ^"-1^"^nrs_ladders ^"-1^"^nrs_flashlight ^"-1^"^nrs_longjump ^"-1^"^nrs_hlitems ^"-1^"^n^n");
+			fputs(f, "rs_jump ^"-1^"^nrs_duck ^"-1^"^nrs_ladders ^"-1^"^nrs_flashlight ^"-1^"^nrs_longjump ^"-1^"^nrs_hlitems ^"-1^"^nrs_autohop ^"-1^"^n^n");
+			fputs(f, "rs_autohop_speedcap ^"-1^"    // -1 auto (HLDM: HL bunny-hop cap, others: no cap) | 1 cap | 0 no cap^n");
+			fputs(f, "rs_autohop_selfsound ^"1^"    // the hopper hears their own auto-jump sound^n");
+			fputs(f, "rs_hlitems_mixed ^"0^"        // 1 = also convert HL leftovers on maps that have the game's own items^n");
 			fputs(f, "rs_ladder_textures ^"1^"     // climb ladder-textured walls on maps that lost their func_ladder^n");
 			fputs(f, "rs_jump_height ^"45^"^nrs_jump_bhopcap ^"1^"^nrs_jump_sound ^"1^"^n");
-			fputs(f, "rs_duck_time ^"0.4^"^nrs_duck_view ^"12^"^nrs_duck_speed_mult ^"0.333^"^nrs_duck_input_speed ^"400^"^n");
+			fputs(f, "// rs_duck_speed_mult: HL is 0.333, but clients keep their own predicted maxspeed, so <1 rubber-bands^n");
+			fputs(f, "rs_duck_time ^"0.4^"^nrs_duck_view ^"12^"^nrs_duck_speed_mult ^"1^"^nrs_duck_input_speed ^"400^"^n");
 			fputs(f, "rs_ladder_speed ^"200^"^nrs_ladder_jumpoff ^"270^"^n");
 			fputs(f, "rs_flashlight_drain ^"0^"    // 1 = Half-Life battery: drains 1% per 1.2 s, recharges 1% per 0.2 s^n");
 			fputs(f, "rs_flashlight_drain_time ^"1.2^"^nrs_flashlight_charge_time ^"0.2^"^nrs_flashlight_hud ^"1^"^n");
@@ -339,9 +362,17 @@ public ev_ResetHUD(id)
 
 // AMXX's is_user_alive() misses bots that persist across a changelevel in
 // some games (seen with TFC foxbot), so check the entity directly.
+// AMXX only knows clients it saw connect through its own hooks; bot
+// frameworks that connect clients directly are invisible to it, so ask the
+// engine instead.
+bool:is_client(id)
+{
+	return 1 <= id <= g_iMaxPlayers && pev_valid(id) && (pev(id, pev_flags) & FL_CLIENT) != 0;
+}
+
 bool:is_playing(id)
 {
-	if (!is_user_connected(id)) return false;
+	if (!is_client(id)) return false;
 	new Float:hp; pev(id, pev_health, hp);
 	return hp > 0.0 && pev(id, pev_deadflag) == 0 && pev(id, pev_iuser1) == 0 && pev(id, pev_solid) != SOLID_NOT;
 }
@@ -352,13 +383,24 @@ bool:is_playing(id)
 
 public fw_CmdStart(id, uc, seed)
 {
-	if (id < 1 || id > 32 || !is_user_connected(id))
+	if (!is_client(id))
 		return FMRES_IGNORED;
 
 	new buttons = get_uc(uc, UC_Buttons);
 	if (g_simUntil[id] > 0.0)
 	{
-		if (get_gametime() < g_simUntil[id] && get_pcvar_num(pc_debug)) { buttons |= g_simButtons[id]; set_uc(uc, UC_Buttons, buttons); }
+		if (get_gametime() < g_simUntil[id] && get_pcvar_num(pc_debug))
+		{
+			buttons = (buttons & ~(IN_FORWARD_ | IN_BACK_ | IN_MOVELEFT_ | IN_MOVERIGHT_ | IN_JUMP_ | IN_DUCK_)) | g_simButtons[id];
+			set_uc(uc, UC_Buttons, buttons);
+			if (g_simHasYaw[id])
+			{
+				new Float:ang[3]; ang[1] = g_simYaw[id];
+				set_uc(uc, UC_ViewAngles, ang);
+				set_pev(id, pev_v_angle, ang);
+				set_uc(uc, UC_ForwardMove, 0.0); set_uc(uc, UC_SideMove, 0.0);
+			}
+		}
 		else g_simUntil[id] = 0.0;
 	}
 	g_cmdButtons[id] = buttons;
@@ -388,6 +430,9 @@ public fw_CmdStart(id, uc, seed)
 
 	if (g_on[F_JUMP])
 		jump_update(id, buttons);
+
+	if (g_on[F_AUTOHOP])
+		autohop_pre(id, buttons);
 
 	g_lastButtons[id] = buttons;
 	return FMRES_IGNORED;
@@ -456,68 +501,72 @@ duck_update(id, buttons)
 	new bool:ducked = (flags & FL_DUCKING_) != 0;
 	new bool:onground = (flags & FL_ONGROUND_) != 0;
 
-	if (!ducked && !g_inDuck[id])
+	if (!ducked)
 	{
 		new Float:vo[3]; pev(id, pev_view_ofs, vo);
 		if (vo[2] > 0.0) g_standView[id] = vo[2];
 		g_standMax[id] = Float:pev_float(id, pev_maxspeed);
 	}
 
-	// PM_ReduceTimers
+	// PM_ReduceTimers (flDuckTime only matters for the long jump)
 	if (g_duckTime[id] > 0.0)
 	{
 		g_duckTime[id] -= float(g_cmdMsec[id]);
 		if (g_duckTime[id] < 0.0) g_duckTime[id] = 0.0;
 	}
 
-	if (ducked)
-		duck_speed_cap(id);
-
-	if (!((buttons & IN_DUCK_) || g_inDuck[id] || ducked))
-		return;
-
 	if (buttons & IN_DUCK_)
 	{
-		new bool:pressed = !(g_lastButtons[id] & IN_DUCK_);
-		if (pressed && !ducked)
+		if (!ducked)
 		{
-			g_duckTime[id] = 1000.0;     // 1 s so super long jump works
-			g_inDuck[id] = true;
+			if (!(g_lastButtons[id] & IN_DUCK_)) g_duckTime[id] = 1000.0;
+			duck_finish(id, onground);
 		}
-
-		if (g_inDuck[id])
+		else
 		{
-			new Float:ttd = gx_clamp(get_pcvar_float(pc_duck_time), 0.0, 1.0);
-			if ((g_duckTime[id] / 1000.0 <= (1.0 - ttd)) || !onground)
-				duck_finish(id, onground);
-			else
-			{
-				new Float:t = gx_max(0.0, 1.0 - g_duckTime[id] / 1000.0);
-				new Float:frac = spline(t, (ttd > 0.0) ? 1.0 / ttd : 1000.0);
-				new Float:sv = stand_view(id);
-				new Float:dv = get_pcvar_float(pc_duck_view);
-				new Float:vo[3]; pev(id, pev_view_ofs, vo);
-				vo[2] = ((dv - DUCK_SHIFT) * frac) + (sv * (1.0 - frac));
-				set_pev(id, pev_view_ofs, vo);
-			}
+			duck_view_ease(id);
+			if (get_pcvar_float(pc_duck_mult) < 0.999) duck_speed_cap(id);
 		}
 	}
-	else
+	else if (ducked)
 		duck_unduck(id, onground);
+}
+
+// The client can't predict a server-side duck, so the hull/origin switch is
+// done in a single step (one correction instead of 0.4 s of them) and the
+// 18-unit origin drop is hidden by raising view_ofs by the same amount, then
+// easing the view down with Half-Life's spline over rs_duck_time.
+duck_view_ease(id)
+{
+	if (g_viewEaseStart[id] <= 0.0) return;
+	new Float:ttd = gx_clamp(get_pcvar_float(pc_duck_time), 0.0, 2.0);
+	new Float:t = get_gametime() - g_viewEaseStart[id];
+	new Float:target = get_pcvar_float(pc_duck_view);
+	new Float:vo[3]; pev(id, pev_view_ofs, vo);
+	if (ttd <= 0.0 || t >= ttd)
+	{
+		vo[2] = target;
+		g_viewEaseStart[id] = 0.0;
+	}
+	else
+	{
+		new Float:frac = spline(t, 1.0 / ttd);
+		vo[2] = g_viewEaseFrom[id] + (target - g_viewEaseFrom[id]) * frac;
+	}
+	set_pev(id, pev_view_ofs, vo);
+	if (get_pcvar_num(pc_debug) >= 2) { new Float:o[3]; pev(id, pev_origin, o); dbg("ease #%d t=%.2f view=%.1f eye=%.1f", id, t, vo[2], o[2] + vo[2]); }
 }
 
 duck_finish(id, bool:onground)
 {
-	new Float:vo[3]; pev(id, pev_view_ofs, vo);
-	vo[2] = get_pcvar_float(pc_duck_view);
-	set_pev(id, pev_view_ofs, vo);
 	set_pev(id, pev_flags, pev(id, pev_flags) | FL_DUCKING_);
 	g_inDuck[id] = false;
-	dbg("duck #%d finished (onground=%d)", id, onground);
+	dbg("duck #%d (onground=%d)", id, onground);
 
 	new Float:mins[3] = { -16.0, -16.0, VEC_DUCK_HULL_MIN_Z }, Float:maxs[3] = { 16.0, 16.0, 18.0 };
 	engfunc(EngFunc_SetSize, id, mins, maxs);
 
+	new Float:vo[3]; pev(id, pev_view_ofs, vo);
 	if (onground)
 	{
 		new Float:o[3]; pev(id, pev_origin, o);
@@ -532,9 +581,21 @@ duck_finish(id, bool:onground)
 				if (!hull_blocked(id, t, HULL_HEAD_)) { o = t; break; }
 			}
 		}
+		new Float:old[3]; pev(id, pev_origin, old);
 		engfunc(EngFunc_SetOrigin, id, o);
+		// keep the eye where it was, then ease it down
+		vo[2] = stand_view(id) + (old[2] - o[2]);
+		g_viewEaseFrom[id] = vo[2];
+		g_viewEaseStart[id] = get_gametime();
 	}
-	duck_speed_cap(id);
+	else
+	{
+		// in the air Half-Life ducks instantly (legs pulled up)
+		vo[2] = get_pcvar_float(pc_duck_view);
+		g_viewEaseStart[id] = 0.0;
+	}
+	set_pev(id, pev_view_ofs, vo);
+	if (get_pcvar_float(pc_duck_mult) < 0.999) duck_speed_cap(id);
 }
 
 duck_unduck(id, bool:onground)
@@ -548,6 +609,7 @@ duck_unduck(id, bool:onground)
 	set_pev(id, pev_flags, pev(id, pev_flags) & ~FL_DUCKING_);
 	g_inDuck[id] = false;
 	g_duckTime[id] = 0.0;
+	g_viewEaseStart[id] = 0.0;
 	dbg("duck #%d stood up (onground=%d)", id, onground);
 	new Float:vo[3]; pev(id, pev_view_ofs, vo);
 	vo[2] = stand_view(id);
@@ -646,6 +708,8 @@ longjump_precheck(id, buttons)
 new g_dbgPrevBtn[33];
 public fw_PostThink(id)
 {
+	if (g_on[F_AUTOHOP])
+		autohop_post(id);
 	if (get_pcvar_num(pc_debug) && (g_cmdButtons[id] & IN_JUMP_) && !(g_dbgPrevBtn[id] & IN_JUMP_))
 	{
 		new Float:v[3]; pev(id, pev_velocity, v);
@@ -735,8 +799,15 @@ public task_lj_respawn(data[])
 //  PreThink: ladders + flashlight battery
 // ======================================================================
 
+new Float:g_dbgThink[33];
 public fw_PreThink(id)
 {
+	if (get_pcvar_num(pc_debug) >= 2 && 1 <= id <= 32 && get_gametime() > g_dbgThink[id])
+	{
+		g_dbgThink[id] = get_gametime() + 1.0;
+		new Float:n[3], Float:hp; pev(id, pev_health, hp);
+		dbg("think #%d client=%d playing=%d hp=%.0f dead=%d iuser1=%d solid=%d vol=%d btn=%d", id, is_client(id), is_playing(id), hp, pev(id, pev_deadflag), pev(id, pev_iuser1), pev(id, pev_solid), (g_numTexLad && is_playing(id)) ? find_ladder_volume(id, n) : false, g_cmdButtons[id]);
+	}
 	if (!is_playing(id))
 	{
 		if (g_ladderFly[id]) { g_ladderFly[id] = false; }
@@ -761,6 +832,8 @@ ladder_update(id)
 	new Float:normal[3];
 	new ladder = find_ladder(id);
 	new bool:found = ladder != 0;
+	if (!found && g_numTexLad)
+		found = find_ladder_volume(id, normal);
 	if (!found && g_texLadders)
 		found = find_texture_ladder(id, normal);
 	if (!found)
@@ -1049,7 +1122,6 @@ Float:pev_float(id, field)
 
 Float:vlen3(const Float:v[3]) { return floatsqroot(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]); }
 vnorm(Float:v[3]) { new Float:l = vlen3(v); if (l > 0.0) { v[0] /= l; v[1] /= l; v[2] /= l; } }
-Float:gx_max(Float:a, Float:b) { return a > b ? a : b; }
 Float:gx_min(Float:a, Float:b) { return a < b ? a : b; }
 Float:gx_clamp(Float:v, Float:lo, Float:hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -1066,8 +1138,14 @@ precache_sound_safe(const snd[])
 public cmd_status(id, level, cid)
 {
 	if (!cmd_access(id, level, cid, 1)) return PLUGIN_HANDLED;
-	console_print(id, "[restorations] v%s game=%d jump=%d duck=%d ladders=%d (func_ladder %d, textured %d) flashlight=%d (drain %d) longjump=%d hlitems=%d (converted %d)",
-		VERSION, g_iGame, g_on[F_JUMP], g_on[F_DUCK], g_on[F_LADDER], g_numLadders, g_texLadders, g_on[F_FLASH], get_pcvar_num(pc_fl_drain), g_on[F_LJ], g_on[F_HLITEMS], g_hlConverted);
+	console_print(id, "[restorations] v%s game=%d jump=%d duck=%d ladders=%d (func_ladder %d, textured %d) flashlight=%d (drain %d) longjump=%d hlitems=%d (converted %d) laddervolumes=%d autohop=%d",
+		VERSION, g_iGame, g_on[F_JUMP], g_on[F_DUCK], g_on[F_LADDER], g_numLadders, g_texLadders, g_on[F_FLASH], get_pcvar_num(pc_fl_drain), g_on[F_LJ], g_on[F_HLITEMS], g_hlConverted, g_numTexLad, g_on[F_AUTOHOP]);
+	for (new k = 0; k < g_numTexLad; k++)
+	{
+		new e = g_texLadEnt[k], Float:mn[3], Float:mx[3];
+		pev(e, pev_absmin, mn); pev(e, pev_absmax, mx);
+		console_print(id, "[restorations]   ladder volume ent %d (%.0f %.0f %.0f)-(%.0f %.0f %.0f) normal %.0f %.0f", e, mn[0], mn[1], mn[2], mx[0], mx[1], mx[2], g_texLadN[k][0], g_texLadN[k][1]);
+	}
 	if (g_on[F_LJ])
 	{
 		new ent = -1, n = 0, holders[64], hl = 0;
@@ -1212,6 +1290,8 @@ public cmd_sim(id, level, cid)
 	if (!t) return PLUGIN_HANDLED;
 	read_argv(2, a, charsmax(a)); g_simButtons[t] = str_to_num(a);
 	read_argv(3, a, charsmax(a)); g_simUntil[t] = get_gametime() + str_to_float(a);
+	g_simHasYaw[t] = read_argc() > 4;
+	if (g_simHasYaw[t]) { read_argv(4, a, charsmax(a)); g_simYaw[t] = str_to_float(a); }
 	console_print(id, "[restorations] sim #%d buttons=%d", t, g_simButtons[t]);
 	return PLUGIN_HANDLED;
 }
@@ -1330,6 +1410,8 @@ hlitems_load_table()
 hlitems_convert()
 {
 	g_hlConverted = 0;
+	g_numPend = 0;
+	g_nativeItems = 0;
 	hlitems_load_table();
 	if (!g_numMap) return;
 
@@ -1352,15 +1434,15 @@ hlitems_convert()
 	fseek(f, ofs, SEEK_SET);
 
 	new line[256], key[64], val[192];
-	new cls[64], Float:origin[3], Float:angles[3], spawnflags, bool:inEnt, bool:haveOrigin;
+	new cls[64], Float:origin[3], Float:angles[3], bool:inEnt, bool:haveOrigin;
 	while (!feof(f) && ftell(f) < ofs + len)
 	{
 		fgets(f, line, charsmax(line));
 		trim(line);
-		if (line[0] == '{') { inEnt = true; cls[0] = 0; haveOrigin = false; spawnflags = 0; angles[0] = angles[1] = angles[2] = 0.0; continue; }
+		if (line[0] == '{') { inEnt = true; cls[0] = 0; haveOrigin = false; angles[0] = angles[1] = angles[2] = 0.0; continue; }
 		if (line[0] == '}')
 		{
-			if (inEnt && cls[0] && haveOrigin) hlitems_spawn(cls, origin, angles, spawnflags);
+			if (inEnt && cls[0] && haveOrigin) hlitems_collect(cls, origin, angles);
 			inEnt = false;
 			continue;
 		}
@@ -1371,31 +1453,44 @@ hlitems_convert()
 		else if (equal(key, "origin")) { parse_vec(val, origin); haveOrigin = true; }
 		else if (equal(key, "angles")) parse_vec(val, angles);
 		else if (equal(key, "angle")) { angles[1] = str_to_float(val); }
-		else if (equal(key, "spawnflags")) spawnflags = str_to_num(val);
 	}
 	fclose(f);
+
+	// A map that already has the game's own weapons/items was made for this
+	// game; its HL leftovers were dropped on purpose, so leave them dropped.
+	if (g_nativeItems == 0 || get_pcvar_num(pc_hl_mixed))
+		for (new i = 0; i < g_numPend; i++) hlitems_spawn(g_pendMap[i], g_pendO[i], g_pendA[i]);
+	else
+		dbg("%s has %d native items: skipping %d HL leftovers", map, g_nativeItems, g_numPend);
 	if (g_hlConverted) log_amx("[restorations] %s: converted %d Half-Life items to DMC items", map, g_hlConverted);
 }
 
-hlitems_spawn(const cls[], const Float:origin[3], const Float:angles[3], spawnflags)
+hlitems_collect(const cls[], const Float:origin[3], const Float:angles[3])
 {
+	if (!(equal(cls, "weapon_", 7) || equal(cls, "item_", 5) || equal(cls, "ammo_", 5)))
+		return;
+	if (class_exists(cls)) { g_nativeItems++; return; }
 	for (new i = 0; i < g_numMap; i++)
 	{
 		if (!equali(cls, g_mapFrom[i])) continue;
-		if (g_mapTo[i][0] == '-') return;
-		// leave it alone if the game itself has this class
-		if (class_exists(cls)) return;
-		new ent = engfunc(EngFunc_CreateNamedEntity, engfunc(EngFunc_AllocString, g_mapTo[i]));
-		if (!pev_valid(ent)) return;
-		set_pev(ent, pev_angles, angles);
-		set_pev(ent, pev_spawnflags, (g_mapFlags[i] >= 0) ? g_mapFlags[i] : 0);
-		engfunc(EngFunc_SetOrigin, ent, origin);
-		dllfunc(DLLFunc_Spawn, ent);
-		g_hlConverted++;
-		dbg("hlitem %s -> %s at %.0f %.0f %.0f", cls, g_mapTo[i], origin[0], origin[1], origin[2]);
+		if (g_mapTo[i][0] == '-' || g_numPend >= MAX_HLPEND) return;
+		g_pendMap[g_numPend] = i;
+		for (new k = 0; k < 3; k++) { g_pendO[g_numPend][k] = origin[k]; g_pendA[g_numPend][k] = angles[k]; }
+		g_numPend++;
 		return;
 	}
-	#pragma unused spawnflags
+}
+
+hlitems_spawn(m, const Float:origin[3], const Float:angles[3])
+{
+	new ent = engfunc(EngFunc_CreateNamedEntity, engfunc(EngFunc_AllocString, g_mapTo[m]));
+	if (!pev_valid(ent)) return;
+	set_pev(ent, pev_angles, angles);
+	set_pev(ent, pev_spawnflags, (g_mapFlags[m] >= 0) ? g_mapFlags[m] : 0);
+	engfunc(EngFunc_SetOrigin, ent, origin);
+	dllfunc(DLLFunc_Spawn, ent);
+	g_hlConverted++;
+	dbg("hlitem %s -> %s at %.0f %.0f %.0f", g_mapFrom[m], g_mapTo[m], origin[0], origin[1], origin[2]);
 }
 
 // a class exists if the engine could create it (probe once per name)
@@ -1460,4 +1555,155 @@ public cmd_testlj(id, level, cid)
 	new Float:ang[3]; pev(t, pev_v_angle, ang);
 	console_print(id, "[restorations] testlj #%d armed; v_angle pitch %.1f yaw %.1f", t, ang[0], ang[1]);
 	return PLUGIN_HANDLED;
+}
+
+// Find brush entities whose faces carry the ladder texture (HL maps converted
+// to DMC keep the ladder as a func_wall but lose the func_ladder volume).
+discover_texture_ladders()
+{
+	g_numTexLad = 0;
+	new match[32];
+	get_pcvar_string(pc_lad_match, match, charsmax(match));
+	new maxents = global_get(glb_maxEntities);
+	static const Float:DIRS[4][3] = { {1.0,0.0,0.0}, {-1.0,0.0,0.0}, {0.0,1.0,0.0}, {0.0,-1.0,0.0} };
+	for (new e = g_iMaxPlayers + 1; e < maxents && g_numTexLad < sizeof g_texLadEnt; e++)
+	{
+		if (!pev_valid(e)) continue;
+		new model[8]; pev(e, pev_model, model, charsmax(model));
+		if (model[0] != '*') continue;
+		new Float:mn[3], Float:mx[3], Float:c[3];
+		pev(e, pev_absmin, mn); pev(e, pev_absmax, mx);
+		for (new i = 0; i < 3; i++) c[i] = (mn[i] + mx[i]) * 0.5;
+		// the climbable face is the broadest ladder-textured face with open
+		// space in front of it (the thin sides and the wall side don't count)
+		new best = -1, Float:bestArea = 0.0;
+		for (new d = 0; d < 4; d++)
+		{
+			new Float:st[3];
+			for (new i = 0; i < 3; i++) st[i] = c[i] + DIRS[d][i] * ((mx[i] - mn[i]) * 0.5 + 8.0);
+			if (engfunc(EngFunc_PointContents, st) == CONTENTS_SOLID_) continue;
+			new tex[32];
+			engfunc(EngFunc_TraceTexture, e, st, c, tex, charsmax(tex));
+			if (containi(tex, match) == -1) continue;
+			new Float:area = (d < 2) ? (mx[1] - mn[1]) * (mx[2] - mn[2]) : (mx[0] - mn[0]) * (mx[2] - mn[2]);
+			if (area > bestArea) { bestArea = area; best = d; }
+		}
+		if (best >= 0)
+		{
+			g_texLadEnt[g_numTexLad] = e;
+			for (new i = 0; i < 3; i++) g_texLadN[g_numTexLad][i] = DIRS[best][i];
+			g_numTexLad++;
+		}
+	}
+	dbg("found %d ladder-textured brush entities", g_numTexLad);
+}
+
+// Half-Life's PM_Ladder treats the player as on a ladder when the player hull
+// overlaps the ladder volume. Emulate a volume 8 units deep in front of each
+// ladder-textured face (crossfire's func_ladder volumes are 8 deep).
+bool:find_ladder_volume(id, Float:normal[3])
+{
+	new Float:pmin[3], Float:pmax[3];
+	pev(id, pev_absmin, pmin);
+	pev(id, pev_absmax, pmax);
+	for (new k = 0; k < g_numTexLad; k++)
+	{
+		new e = g_texLadEnt[k];
+		if (!pev_valid(e)) continue;
+		new Float:lmin[3], Float:lmax[3];
+		pev(e, pev_absmin, lmin); pev(e, pev_absmax, lmax);
+		for (new i = 0; i < 2; i++)
+		{
+			if (g_texLadN[k][i] > 0.5)  lmax[i] += 8.0;
+			if (g_texLadN[k][i] < -0.5) lmin[i] -= 8.0;
+		}
+		if (pmin[0] > lmax[0] || pmax[0] < lmin[0] ||
+		    pmin[1] > lmax[1] || pmax[1] < lmin[1] ||
+		    pmin[2] > lmax[2] || pmax[2] < lmin[2])
+			continue;
+		for (new i = 0; i < 3; i++) normal[i] = g_texLadN[k][i];
+		return true;
+	}
+	return false;
+}
+
+// ======================================================================
+//  Autohop
+// ======================================================================
+// PM_Jump refuses to jump while pmove->oldbuttons has IN_JUMP ("don't pogo
+// stick"). The engine copies pev->oldbuttons into pmove after PlayerPreThink,
+// so clearing the bit here, while jump is held on the ground, lets the game's
+// own PM_Jump fire on the first ground frame - before PM_Friction - with the
+// game's own jump height and sound.
+autohop_pre(id, buttons)
+{
+	g_ahArmed[id] = false;
+	new flags = pev(id, pev_flags);
+	g_ahWasGround[id] = (flags & FL_ONGROUND_) != 0;
+	if (!(buttons & IN_JUMP_) || !(flags & FL_ONGROUND_)) return;
+	if (pev(id, pev_waterlevel) >= 2 || pev(id, pev_movetype) != MOVETYPE_WALK_) return;
+	if (g_on[F_JUMP]) return;                    // emulated-jump games handle their own
+
+	new ob = pev(id, pev_oldbuttons);
+	if (ob & IN_JUMP_)
+	{
+		set_pev(id, pev_oldbuttons, ob & ~IN_JUMP_);
+		g_ahArmed[id] = true;                    // an automatic (held) jump
+	}
+
+	// optional: undo PM_PreventMegaBunnyJumping for this jump
+	new cap = get_pcvar_num(pc_ah_cap);
+	if (cap < 0) cap = (g_iGame == GAME_HL) ? 1 : 0;
+	if (!cap)
+	{
+		new Float:ms = Float:pev_float(id, pev_maxspeed);
+		new Float:sv = get_cvar_float("sv_maxspeed");
+		if (sv > 0.0 && (ms <= 0.0 || sv < ms)) ms = sv;
+		new Float:vel[3]; pev(id, pev_velocity, vel);
+		new Float:spd = vlen3(vel), Float:lim = BUNNYJUMP_FACTOR * ms;
+		if (ms > 0.0 && spd > lim)
+		{
+			new Float:f = 0.65 * lim / spd;         // what the game is about to apply
+			for (new i = 0; i < 3; i++) vel[i] /= f;
+			set_pev(id, pev_velocity, vel);
+		}
+	}
+}
+
+// The engine never sends a player their own server-side movement sounds
+// (the client is expected to play its predicted ones), and the client can't
+// predict an auto-jump, so give the hopper their jump sound locally.
+autohop_post(id)
+{
+	if (!g_ahArmed[id]) return;
+	g_ahArmed[id] = false;
+	if (!g_ahWasGround[id] || (pev(id, pev_flags) & FL_ONGROUND_)) return;
+	new Float:v[3]; pev(id, pev_velocity, v);
+	if (v[2] < 150.0) return;
+	dbg("autohop #%d vz=%.1f speed=%.1f", id, v[2], floatsqroot(v[0]*v[0] + v[1]*v[1]));
+	if (!get_pcvar_num(pc_ah_sound) || is_user_bot(id)) return;
+	new snd[48];
+	if (g_iGame == GAME_HL) surface_step_name(id, snd, charsmax(snd));
+	else copy(snd, charsmax(snd), "player/plyrjmp8.wav");
+	client_cmd(id, "spk ^"%s^"", snd);
+}
+
+surface_step_name(id, out[], len)
+{
+	new step = 0;
+	if (!g_tMaterials) load_materials();
+	new Float:st[3], Float:e[3], tex[32];
+	pev(id, pev_origin, st);
+	e = st; e[2] -= 64.0;
+	engfunc(EngFunc_TraceTexture, 0, st, e, tex, charsmax(tex));
+	new pos = 0;
+	if ((tex[0] == '-' || tex[0] == '+') && strlen(tex) > 2) pos = 2;
+	if (tex[pos] == '{' || tex[pos] == '!' || tex[pos] == '~' || tex[pos] == ' ') pos++;
+	new name[16]; copy(name, 12, tex[pos]); strtoupper(name);
+	new c;
+	if (TrieGetCell(g_tMaterials, name, c))
+	{
+		switch (c) { case 'M': step = 1; case 'D': step = 2; case 'V': step = 3; case 'G': step = 4; case 'T': step = 5; case 'S': step = 6; }
+	}
+	copy(out, len, STEP_SND[step][random_num(0, 3)]);
 }

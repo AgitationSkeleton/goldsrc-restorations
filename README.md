@@ -12,10 +12,11 @@ games removed. Each feature is ported from the Half-Life SDK (`pm_shared.c`,
 | **Flashlight** | Deathmatch Classic | HL's flashlight code is there, but there's no impulse 100 and no HEV suit |
 | **Long jump module** | Team Fortress Classic | `item_longjump` spawns but does nothing |
 | **HL map items** | Deathmatch Classic | HL weapons/ammo/items don't exist in DMC, so they vanish |
+| **Autohop** | Half-Life DM, DMC, TFC | `PM_Jump`: `if (oldbuttons & IN_JUMP) return; // don't pogo stick` |
 
 Every feature defaults to **auto**: it only switches on in the games that lack it, so the
-same plugin and config can go on all your GoldSrc servers. Half-Life DM and Sven Co-op
-have everything natively and get nothing by default.
+same plugin and config can go on all your GoldSrc servers. Sven Co-op gets nothing by
+default, and Half-Life DM gets only autohop.
 
 ## How each one matches Half-Life
 
@@ -25,19 +26,26 @@ have everything natively and get nothing by default.
   from, using `materials.txt`. In water you swim up at 100/80/50 u/s with wade sounds,
   like HL.
 * **Crouch**: the real duck hull (32×32×36, using the engine's hull 3, so collisions are
-  real). On the ground the duck takes HL's 0.4 s with the same spline-eased view drop;
-  in the air it is instant and pulls your legs up (+18 units for duck jumps). Speed is
-  HL's ×0.333, and standing up only happens when there's room. DMC's player model
-  has crouch animations; **Ricochet's models have none**, so other players see a
-  standing model even though the hull is crouched.
+  real), Half-Life's crouched eye height, and the HL spline for the view. In the air it is
+  instant and pulls your legs up (+18 units for duck jumps), and standing up only happens
+  when there's room. The client can't predict a duck these games don't have, so the hull
+  switches in **one** step (a single correction instead of 0.4 s of them). The 18-unit
+  origin drop is hidden by raising the view by the same amount in that same update, then
+  easing it down over `rs_duck_time` with HL's spline, so the eye never jumps.
+  Crouch-walking is **full speed by default**. HL's ×0.333 is available
+  (`rs_duck_speed_mult 0.333`), but GoldSrc clients keep their own predicted `maxspeed`
+  (`HUD_TxferPredictionData`), so any server-side slowdown rubber-bands. DMC's player
+  model has crouch animations; **Ricochet's models have none**.
 * **Ladders**: HL's ladder maths: 200 u/s, along the ladder plane relative to where
   you look, jump-off velocity `normal × 270`, half speed while ducked, and ladder
   footsteps from the game's own step code. It works with:
   * `func_ladder` volumes (HL maps run on DMC: e.g. crossfire's 4 ladders),
   * **ladder-textured walls** (`rs_ladder_textures`), because DMC's conversions of HL maps
-    (dmc_crossfire, dmc_casbah, dmc_hellmouth) kept the ladder texture but dropped the
-    `func_ladder`. The map's BSP texture list is read once, so this costs nothing on maps
-    without ladders.
+    (dmc_crossfire, dmc_casbah, dmc_hellmouth) kept the ladder texture on a `func_wall` but
+    dropped the `func_ladder`. At map start the plugin finds those brushes and their
+    climbable face, then treats the 8 units in front of the face as an HL ladder volume.
+    You're on the ladder whenever your hull overlaps it, with no aiming or centring
+    needed, just like HL. Maps without ladder textures pay nothing.
 * **Flashlight**: impulse 100 (the normal flashlight key) toggles the engine's
   `EF_DIMLIGHT`, which is exactly what HL does, so the light looks and casts the same.
   It plays `items/flashlight1.wav`. Battery drain is **off by default**; set
@@ -52,10 +60,23 @@ have everything natively and get nothing by default.
   their DMC equivalents at the same spot. The mapping lives in
   `goldsrc_restorations_hlitems.ini` (e.g. `weapon_rpg → weapon_rocketlauncher`,
   `ammo_buckshot → item_shells`, `item_battery → item_armor1`; `-` drops an item). Only
-  classnames the game doesn't have are touched, so DMC's own maps are never changed.
+  classnames the game doesn't have are touched, and only on maps with **none** of the
+  game's own weapons or items. DMC's ports of HL maps still contain a few HL leftovers that
+  DMC drops on purpose (e.g. dmc_crossfire's `weapon_rpg`/`item_battery`); those stay
+  dropped unless you set `rs_hlitems_mixed 1`.
+* **Autohop**: hold jump to keep hopping. Half-Life refuses to jump while the jump button
+  is still held from the last jump (`pmove->oldbuttons & IN_JUMP`). The engine copies
+  `pev->oldbuttons` into pmove right after `PlayerPreThink`, so the plugin clears that bit
+  for players holding jump on the ground. The **game's own** `PM_Jump` then fires on the
+  first ground frame, *before* `PM_Friction`, so landings cost no speed, and jump height
+  and sounds are each game's own. `rs_autohop_speedcap` keeps HL's bunny-hop cap
+  (1.7 × maxspeed → 0.65) on HLDM by default and lifts it on DMC/TFC. The engine never
+  sends a player their own server-side movement sounds, so the hopper is given their
+  jump sound locally (`rs_autohop_selfsound`). Like any server-side bhop, the client
+  doesn't predict the re-jump, so on high ping you'll see it start one round trip late.
 
-All of it runs on the server. Jump, crouch and ladders are not client-predicted in games
-whose client code lacks them, so on high ping they react one round trip late.
+All of it runs on the server. Jump, crouch, ladders and autohop are not client-predicted in
+games whose client code lacks them, so on high ping they react one round trip late.
 
 ## Install
 
@@ -72,13 +93,16 @@ standard Half-Life ones.
 
 | cvar | default | |
 |---|---|---|
-| `rs_jump` `rs_duck` `rs_ladders` `rs_flashlight` `rs_longjump` `rs_hlitems` | -1 | -1 auto · 0 off · 1 force on |
+| `rs_jump` `rs_duck` `rs_ladders` `rs_flashlight` `rs_longjump` `rs_hlitems` `rs_autohop` | -1 | -1 auto · 0 off · 1 force on |
+| `rs_autohop_speedcap` | -1 | -1 auto (HLDM 1, others 0) · 1 HL bunny-hop cap · 0 no cap |
+| `rs_autohop_selfsound` | 1 | hopper hears their own auto-jump |
+| `rs_hlitems_mixed` | 0 | 1 = also convert HL leftovers on maps that have the game's own items |
 | `rs_jump_height` | 45 | jump height in units |
 | `rs_jump_bhopcap` | 1 | HL bunny-hop speed cap |
 | `rs_jump_sound` | 1 | surface footstep on jump |
 | `rs_duck_time` | 0.4 | seconds to crouch on the ground |
 | `rs_duck_view` | 12 | crouched eye height |
-| `rs_duck_speed_mult` / `rs_duck_input_speed` | 0.333 / 400 | crouched speed = input × mult |
+| `rs_duck_speed_mult` / `rs_duck_input_speed` | 1 / 400 | crouched speed = input × mult (HL: 0.333, rubber-bands) |
 | `rs_ladder_speed` / `rs_ladder_jumpoff` | 200 / 270 | |
 | `rs_ladder_textures` / `rs_ladder_texture_match` | 1 / ladder | climb walls whose texture contains this |
 | `rs_flashlight_drain` | 0 | 1 = HL battery |
@@ -93,6 +117,7 @@ standard Half-Life ones.
 * `rs_status`: what's active on this map (ladders found, items converted, ...).
 * `rs_flashlight_toggle <player>`: toggle someone's flashlight.
 * `rs_ladder_test <x> <y> <z> <yaw>`: test textured-ladder detection at a point.
+* `tests/rs_movetest.sma`: a test-only fake-client driver (not for live servers).
 * With `rs_debug 1` (rcon access): `rs_inspect`, `rs_sim`, `rs_tp`, `rs_push`, `rs_givelj`,
   `rs_testlj` drive and inspect bots for testing, plus a log line per event.
 

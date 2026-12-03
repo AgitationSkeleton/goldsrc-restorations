@@ -1,3 +1,4 @@
 .amxinc/
 *.amx
 desktop.ini
+tests/*.amxx
