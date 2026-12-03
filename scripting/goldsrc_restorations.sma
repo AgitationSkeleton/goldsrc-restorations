@@ -22,7 +22,7 @@
 #include <fakemeta>
 
 #define PLUGIN  "GoldSrc Restorations"
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 #define AUTHOR  "AgitationSkeleton"
 
 enum { GAME_OTHER = 0, GAME_HL, GAME_TFC, GAME_DMC, GAME_RICO, GAME_SVEN };
@@ -93,7 +93,7 @@ new const LADDER_SND[4][] = { "player/pl_ladder1.wav", "player/pl_ladder2.wav", 
 // --- cvars ---
 new pc_feat[F_COUNT];
 new pc_jump_height, pc_jump_bhopcap, pc_jump_sound;
-new pc_duck_time, pc_duck_view, pc_duck_mult, pc_duck_input;
+new pc_duck_view, pc_duck_mult, pc_duck_input;
 new pc_lad_speed, pc_lad_jumpoff, pc_lad_textures, pc_lad_match;
 new pc_fl_drain, pc_fl_drain_time, pc_fl_charge_time, pc_fl_hud;
 new pc_lj_speed, pc_lj_height, pc_lj_punch, pc_lj_respawn, pc_lj_voice, pc_lj_keep;
@@ -121,6 +121,7 @@ new Float:g_standMax[33];
 new bool:g_capped[33];
 new Float:g_viewEaseStart[33];
 new Float:g_viewEaseFrom[33];
+new Float:g_dbgDuckUntil[33];
 
 // jump / longjump
 new bool:g_ljPending[33];
@@ -173,9 +174,8 @@ public plugin_precache()
 	pc_jump_bhopcap   = register_cvar("rs_jump_bhopcap",     "1");     // HL PM_PreventMegaBunnyJumping
 	pc_jump_sound     = register_cvar("rs_jump_sound",       "1");     // surface step sound on jump (HL)
 
-	pc_duck_time      = register_cvar("rs_duck_time",        "0.4");   // TIME_TO_DUCK
 	pc_duck_view      = register_cvar("rs_duck_view",        "12");    // VEC_DUCK_VIEW
-	pc_duck_mult      = register_cvar("rs_duck_speed_mult",  "1");     // HL is 0.333, but clients can't predict it (rubber-banding)
+	pc_duck_mult      = register_cvar("rs_duck_speed_mult",  "0.333"); // PLAYER_DUCKING_MULTIPLIER (clients clamp their own cmds to it)
 	pc_duck_input     = register_cvar("rs_duck_input_speed", "400");   // cl_forwardspeed the cap is based on
 
 	pc_lad_speed      = register_cvar("rs_ladder_speed",     "200");   // MAX_CLIMB_SPEED
@@ -299,8 +299,7 @@ load_config()
 			fputs(f, "rs_hlitems_mixed ^"0^"        // 1 = also convert HL leftovers on maps that have the game's own items^n");
 			fputs(f, "rs_ladder_textures ^"1^"     // climb ladder-textured walls on maps that lost their func_ladder^n");
 			fputs(f, "rs_jump_height ^"45^"^nrs_jump_bhopcap ^"1^"^nrs_jump_sound ^"1^"^n");
-			fputs(f, "// rs_duck_speed_mult: HL is 0.333, but clients keep their own predicted maxspeed, so <1 rubber-bands^n");
-			fputs(f, "rs_duck_time ^"0.4^"^nrs_duck_view ^"12^"^nrs_duck_speed_mult ^"1^"^nrs_duck_input_speed ^"400^"^n");
+			fputs(f, "rs_duck_view ^"12^"^nrs_duck_speed_mult ^"0.333^"^nrs_duck_input_speed ^"400^"^n");
 			fputs(f, "rs_ladder_speed ^"200^"^nrs_ladder_jumpoff ^"270^"^n");
 			fputs(f, "rs_flashlight_drain ^"0^"    // 1 = Half-Life battery: drains 1% per 1.2 s, recharges 1% per 0.2 s^n");
 			fputs(f, "rs_flashlight_drain_time ^"1.2^"^nrs_flashlight_charge_time ^"0.2^"^nrs_flashlight_hud ^"1^"^n");
@@ -532,66 +531,56 @@ duck_update(id, buttons)
 		duck_unduck(id, onground);
 }
 
-// The client can't predict a server-side duck, so the hull/origin switch is
-// done in a single step (one correction instead of 0.4 s of them) and the
-// 18-unit origin drop is hidden by raising view_ofs by the same amount, then
-// easing the view down with Half-Life's spline over rs_duck_time.
+// Eases view_ofs from where it was to the crouched eye height (only used for
+// the part the settling motion doesn't cover, e.g. Ricochet's 28 -> 12).
 duck_view_ease(id)
 {
 	if (g_viewEaseStart[id] <= 0.0) return;
-	new Float:ttd = gx_clamp(get_pcvar_float(pc_duck_time), 0.0, 2.0);
+	new Float:dur = 0.21;                            // ~ time to settle 18 units
 	new Float:t = get_gametime() - g_viewEaseStart[id];
 	new Float:target = get_pcvar_float(pc_duck_view);
 	new Float:vo[3]; pev(id, pev_view_ofs, vo);
-	if (ttd <= 0.0 || t >= ttd)
+	if (t >= dur)
 	{
 		vo[2] = target;
 		g_viewEaseStart[id] = 0.0;
 	}
 	else
-	{
-		new Float:frac = spline(t, 1.0 / ttd);
-		vo[2] = g_viewEaseFrom[id] + (target - g_viewEaseFrom[id]) * frac;
-	}
+		vo[2] = g_viewEaseFrom[id] + (target - g_viewEaseFrom[id]) * spline(t, 1.0 / dur);
 	set_pev(id, pev_view_ofs, vo);
 	if (get_pcvar_num(pc_debug) >= 2) { new Float:o[3]; pev(id, pev_origin, o); dbg("ease #%d t=%.2f view=%.1f eye=%.1f", id, t, vo[2], o[2] + vo[2]); }
 }
 
+// The client can't predict a duck its own pmove doesn't have, and it only
+// smooths *upward* origin steps. So instead of teleporting the origin down 18
+// units, switch to the duck hull in place: the hull's bottom is then 18 units
+// above the floor and both server and client pmove let the player settle onto
+// the floor with normal gravity - a motion the client predicts frame by frame.
 duck_finish(id, bool:onground)
 {
 	set_pev(id, pev_flags, pev(id, pev_flags) | FL_DUCKING_);
 	g_inDuck[id] = false;
 	dbg("duck #%d (onground=%d)", id, onground);
+	g_dbgDuckUntil[id] = get_gametime() + 0.4;
 
 	new Float:mins[3] = { -16.0, -16.0, VEC_DUCK_HULL_MIN_Z }, Float:maxs[3] = { 16.0, 16.0, 18.0 };
 	engfunc(EngFunc_SetSize, id, mins, maxs);
+	if (onground)
+		set_pev(id, pev_flags, pev(id, pev_flags) & ~FL_ONGROUND_);
 
 	new Float:vo[3]; pev(id, pev_view_ofs, vo);
-	if (onground)
+	new Float:sv = stand_view(id), Float:dv = get_pcvar_float(pc_duck_view);
+	// standing eye = origin + sv; after settling it is origin - 18 + dv.
+	// The fall covers 18 units; ease only what's left (sv - dv), if it's noticeable.
+	if (onground && sv - dv > 8.0)
 	{
-		new Float:o[3]; pev(id, pev_origin, o);
-		o[2] -= DUCK_SHIFT;
-		// PM_FixPlayerCrouchStuck(STUCK_MOVEUP)
-		if (hull_blocked(id, o, HULL_HEAD_))
-		{
-			new Float:t[3]; t = o;
-			for (new i = 0; i < 36; i++)
-			{
-				t[2] += 1.0;
-				if (!hull_blocked(id, t, HULL_HEAD_)) { o = t; break; }
-			}
-		}
-		new Float:old[3]; pev(id, pev_origin, old);
-		engfunc(EngFunc_SetOrigin, id, o);
-		// keep the eye where it was, then ease it down
-		vo[2] = stand_view(id) + (old[2] - o[2]);
-		g_viewEaseFrom[id] = vo[2];
+		vo[2] = sv;
+		g_viewEaseFrom[id] = sv;
 		g_viewEaseStart[id] = get_gametime();
 	}
 	else
 	{
-		// in the air Half-Life ducks instantly (legs pulled up)
-		vo[2] = get_pcvar_float(pc_duck_view);
+		vo[2] = dv;
 		g_viewEaseStart[id] = 0.0;
 	}
 	set_pev(id, pev_view_ofs, vo);
@@ -710,6 +699,11 @@ public fw_PostThink(id)
 {
 	if (g_on[F_AUTOHOP])
 		autohop_post(id);
+	if (get_pcvar_num(pc_debug) >= 2 && get_gametime() < g_dbgDuckUntil[id])
+	{
+		new Float:o[3], Float:vo[3], Float:v[3]; pev(id, pev_origin, o); pev(id, pev_view_ofs, vo); pev(id, pev_velocity, v);
+		dbg("settle #%d z=%.1f vz=%.1f onground=%d view=%.1f eye=%.1f", id, o[2], v[2], (pev(id, pev_flags) & FL_ONGROUND_) != 0, vo[2], o[2] + vo[2]);
+	}
 	if (get_pcvar_num(pc_debug) && (g_cmdButtons[id] & IN_JUMP_) && !(g_dbgPrevBtn[id] & IN_JUMP_))
 	{
 		new Float:v[3]; pev(id, pev_velocity, v);
@@ -1123,7 +1117,6 @@ Float:pev_float(id, field)
 Float:vlen3(const Float:v[3]) { return floatsqroot(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]); }
 vnorm(Float:v[3]) { new Float:l = vlen3(v); if (l > 0.0) { v[0] /= l; v[1] /= l; v[2] /= l; } }
 Float:gx_min(Float:a, Float:b) { return a < b ? a : b; }
-Float:gx_clamp(Float:v, Float:lo, Float:hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 precache_sound_safe(const snd[])
 {

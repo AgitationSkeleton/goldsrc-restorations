@@ -26,16 +26,18 @@ default, and Half-Life DM gets only autohop.
   from, using `materials.txt`. In water you swim up at 100/80/50 u/s with wade sounds,
   like HL.
 * **Crouch**: the real duck hull (32×32×36, using the engine's hull 3, so collisions are
-  real), Half-Life's crouched eye height, and the HL spline for the view. In the air it is
-  instant and pulls your legs up (+18 units for duck jumps), and standing up only happens
-  when there's room. The client can't predict a duck these games don't have, so the hull
-  switches in **one** step (a single correction instead of 0.4 s of them). The 18-unit
-  origin drop is hidden by raising the view by the same amount in that same update, then
-  easing it down over `rs_duck_time` with HL's spline, so the eye never jumps.
-  Crouch-walking is **full speed by default**. HL's ×0.333 is available
-  (`rs_duck_speed_mult 0.333`), but GoldSrc clients keep their own predicted `maxspeed`
-  (`HUD_TxferPredictionData`), so any server-side slowdown rubber-bands. DMC's player
-  model has crouch animations; **Ricochet's models have none**.
+  real), HL's crouched eye height (12), and HL's ×0.333 crouch speed. The speed is client-
+  predicted, because DMC/Ricochet clients clamp their own movement commands to the
+  server-sent max speed (`CL_CreateMove` → `GetClientMaxspeed`), just like HL's. In the air
+  it is instant and pulls your legs up (+18 units for duck jumps), and standing up only
+  happens when there's room (HL's +18 step, which the client's own stair smoothing glides
+  over). On the ground, the client can't predict a duck its own pmove doesn't have, and it
+  only smooths *upward* steps. So instead of teleporting you down 18 units, the plugin
+  switches to the crouch hull in place and you settle onto the floor under normal gravity
+  (~0.2 s, below the landing-sound speed). The client predicts that motion frame by frame,
+  so it's smooth. Any remaining eye-height difference (Ricochet's 28 → 12) is eased with
+  HL's spline over the same time. DMC's player model has crouch animations; **Ricochet's
+  models have none**.
 * **Ladders**: HL's ladder maths: 200 u/s, along the ladder plane relative to where
   you look, jump-off velocity `normal × 270`, half speed while ducked, and ladder
   footsteps from the game's own step code. It works with:
@@ -100,9 +102,8 @@ standard Half-Life ones.
 | `rs_jump_height` | 45 | jump height in units |
 | `rs_jump_bhopcap` | 1 | HL bunny-hop speed cap |
 | `rs_jump_sound` | 1 | surface footstep on jump |
-| `rs_duck_time` | 0.4 | seconds to crouch on the ground |
 | `rs_duck_view` | 12 | crouched eye height |
-| `rs_duck_speed_mult` / `rs_duck_input_speed` | 1 / 400 | crouched speed = input × mult (HL: 0.333, rubber-bands) |
+| `rs_duck_speed_mult` / `rs_duck_input_speed` | 0.333 / 400 | crouched speed = input × mult (HL) |
 | `rs_ladder_speed` / `rs_ladder_jumpoff` | 200 / 270 | |
 | `rs_ladder_textures` / `rs_ladder_texture_match` | 1 / ladder | climb walls whose texture contains this |
 | `rs_flashlight_drain` | 0 | 1 = HL battery |
