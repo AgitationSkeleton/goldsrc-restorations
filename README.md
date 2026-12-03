@@ -12,7 +12,7 @@ games removed. Each feature is ported from the Half-Life SDK (`pm_shared.c`,
 | **Flashlight** | Deathmatch Classic | HL's flashlight code is there, but there's no impulse 100 and no HEV suit |
 | **Long jump module** | Team Fortress Classic | `item_longjump` spawns but does nothing |
 | **HL map items** | Deathmatch Classic | HL weapons/ammo/items don't exist in DMC, so they vanish |
-| **Autohop** | Half-Life DM, DMC, TFC | `PM_Jump`: `if (oldbuttons & IN_JUMP) return; // don't pogo stick` |
+| **Autohop** | Half-Life DM, DMC, TFC, Ricochet | `PM_Jump`: `if (oldbuttons & IN_JUMP) return; // don't pogo stick` |
 
 Every feature defaults to **auto**: it only switches on in the games that lack it, so the
 same plugin and config can go on all your GoldSrc servers. Sven Co-op gets nothing by
@@ -71,11 +71,17 @@ default, and Half-Life DM gets only autohop.
   `pev->oldbuttons` into pmove right after `PlayerPreThink`, so the plugin clears that bit
   for players holding jump on the ground. The **game's own** `PM_Jump` then fires on the
   first ground frame, *before* `PM_Friction`, so landings cost no speed, and jump height
-  and sounds are each game's own. `rs_autohop_speedcap` keeps HL's bunny-hop cap
-  (1.7 × maxspeed → 0.65) on HLDM by default and lifts it on DMC/TFC. The engine never
-  sends a player their own server-side movement sounds, so the hopper is given their
-  jump sound locally (`rs_autohop_selfsound`). Like any server-side bhop, the client
-  doesn't predict the re-jump, so on high ping you'll see it start one round trip late.
+  and sounds are each game's own. (In Ricochet the plugin's own jump simply keeps hopping.)
+  **No speed cap by default** (`rs_autohop_speedcap 0`): `PM_PreventMegaBunnyJumping` doesn't
+  scale speed by a ratio, it *sets* anything over 1.7 × maxspeed to 0.65 of that limit
+  (≈354 u/s at 320 maxspeed), so it can't be undone afterwards. Instead the plugin trims
+  the horizontal speed to just under the limit for that one pmove frame and adds the
+  trimmed part back right after, keeping whatever pmove did that frame. Measured: 700 u/s
+  in, 700 u/s out, hop after hop (353.5 with `rs_autohop_speedcap 1`, which is HL's rule).
+  The engine never sends a player their own server-side movement sounds, so the hopper is
+  given their jump sound locally (`rs_autohop_selfsound`). Like any server-side bhop, the
+  client doesn't predict the re-jump, so on high ping you'll see it start one round trip
+  late.
 
 All of it runs on the server. Jump, crouch, ladders and autohop are not client-predicted in
 games whose client code lacks them, so on high ping they react one round trip late.
@@ -96,7 +102,7 @@ standard Half-Life ones.
 | cvar | default | |
 |---|---|---|
 | `rs_jump` `rs_duck` `rs_ladders` `rs_flashlight` `rs_longjump` `rs_hlitems` `rs_autohop` | -1 | -1 auto · 0 off · 1 force on |
-| `rs_autohop_speedcap` | -1 | -1 auto (HLDM 1, others 0) · 1 HL bunny-hop cap · 0 no cap |
+| `rs_autohop_speedcap` | 0 | 0 no bunny-hop speed cap while autohop is on · 1 keep HL's cap |
 | `rs_autohop_selfsound` | 1 | hopper hears their own auto-jump |
 | `rs_hlitems_mixed` | 0 | 1 = also convert HL leftovers on maps that have the game's own items |
 | `rs_jump_height` | 45 | jump height in units |

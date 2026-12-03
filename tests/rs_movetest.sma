@@ -16,6 +16,7 @@ public plugin_init()
 	register_srvcmd("rs_mt_spawn", "cmd_spawn");
 	register_srvcmd("rs_mt_run", "cmd_run");
 	register_srvcmd("rs_mt_tp", "cmd_tp");
+	register_srvcmd("rs_mt_push", "cmd_push");
 	register_forward(FM_StartFrame, "fw_StartFrame");
 }
 
@@ -81,5 +82,13 @@ public cmd_tp()
 	engfunc(EngFunc_SetOrigin, g_bot, o);
 	new Float:z[3]; set_pev(g_bot, pev_velocity, z);
 	server_print("[mt] tp %.0f %.0f %.0f", o[0], o[1], o[2]);
+	return PLUGIN_HANDLED;
+}
+
+public cmd_push()
+{
+	new a[16], Float:v[3];
+	for (new i = 0; i < 3; i++) { read_argv(i + 1, a, charsmax(a)); v[i] = str_to_float(a); }
+	set_pev(g_bot, pev_velocity, v);
 	return PLUGIN_HANDLED;
 }

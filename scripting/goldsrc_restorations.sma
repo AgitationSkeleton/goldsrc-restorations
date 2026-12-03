@@ -22,7 +22,7 @@
 #include <fakemeta>
 
 #define PLUGIN  "GoldSrc Restorations"
-#define VERSION "1.2.0"
+#define VERSION "1.2.1"
 #define AUTHOR  "AgitationSkeleton"
 
 enum { GAME_OTHER = 0, GAME_HL, GAME_TFC, GAME_DMC, GAME_RICO, GAME_SVEN };
@@ -36,7 +36,7 @@ new const bool:AUTO_ON[6][F_COUNT] =
 	{ false, false, false, false, false, false, true  },   // Half-Life DM (+ autohop)
 	{ false, false, false, false, true,  false, true  },   // TFC (+ autohop)
 	{ false, true,  true,  true,  false, true,  true  },   // DMC (+ HL map items, autohop)
-	{ true,  true,  false, false, false, false, false },   // Ricochet
+	{ true,  true,  false, false, false, false, true  },   // Ricochet (+ autohop)
 	{ false, false, false, false, false, false, false }    // Sven Co-op (all native)
 };
 
@@ -130,6 +130,8 @@ new bool:g_hasLJ[33];
 new Float:g_swimTime[33];
 new bool:g_ahArmed[33];
 new bool:g_ahWasGround[33];
+new bool:g_ahTrim[33];
+new Float:g_ahTrimDelta[33][2];
 
 // ladders
 new g_ladders[64];
@@ -196,7 +198,7 @@ public plugin_precache()
 	pc_lj_keep        = register_cvar("rs_longjump_keep",    "0");     // 1 = keep module after death
 
 	pc_debug          = register_cvar("rs_debug",            "0");
-	pc_ah_cap         = register_cvar("rs_autohop_speedcap", "-1");    // -1 auto (HLDM 1, others 0) | 1 HL bunny-hop cap | 0 no cap
+	pc_ah_cap         = register_cvar("rs_autohop_speedcap", "0");     // 0 no bunny-hop speed cap while autohop is on | 1 keep HL's cap
 	pc_ah_sound       = register_cvar("rs_autohop_selfsound","1");     // let the hopper hear their own auto-jumps
 	pc_hl_mixed       = register_cvar("rs_hlitems_mixed",    "0");     // 1 = also convert HL leftovers on maps that have the game's own items
 
@@ -294,7 +296,7 @@ load_config()
 		{
 			fputs(f, "// GoldSrc Restorations - read at every map start. -1 = auto (on only where the game lacks it)^n");
 			fputs(f, "rs_jump ^"-1^"^nrs_duck ^"-1^"^nrs_ladders ^"-1^"^nrs_flashlight ^"-1^"^nrs_longjump ^"-1^"^nrs_hlitems ^"-1^"^nrs_autohop ^"-1^"^n^n");
-			fputs(f, "rs_autohop_speedcap ^"-1^"    // -1 auto (HLDM: HL bunny-hop cap, others: no cap) | 1 cap | 0 no cap^n");
+			fputs(f, "rs_autohop_speedcap ^"0^"     // 0 = no bunny-hop speed cap while autohop is on | 1 = keep Half-Life's cap^n");
 			fputs(f, "rs_autohop_selfsound ^"1^"    // the hopper hears their own auto-jump sound^n");
 			fputs(f, "rs_hlitems_mixed ^"0^"        // 1 = also convert HL leftovers on maps that have the game's own items^n");
 			fputs(f, "rs_ladder_textures ^"1^"     // climb ladder-textured walls on maps that lost their func_ladder^n");
@@ -467,10 +469,11 @@ jump_update(id, buttons)
 
 	if (!(flags & FL_ONGROUND_))
 		return;                         // in air: no effect
-	if (g_lastButtons[id] & IN_JUMP_)
-		return;                         // don't pogo stick
+	new bool:autohop = bool:g_on[F_AUTOHOP];
+	if ((g_lastButtons[id] & IN_JUMP_) && !autohop)
+		return;                         // don't pogo stick (autohop: keep hopping)
 
-	if (get_pcvar_num(pc_jump_bhopcap))
+	if (get_pcvar_num(pc_jump_bhopcap) && !(autohop && get_pcvar_num(pc_ah_cap) <= 0))
 	{
 		new Float:maxs = BUNNYJUMP_FACTOR * Float:pev_float(id, pev_maxspeed);
 		new Float:spd = vlen3(vel);
@@ -698,7 +701,10 @@ new g_dbgPrevBtn[33];
 public fw_PostThink(id)
 {
 	if (g_on[F_AUTOHOP])
+	{
+		ahop_restore(id);
 		autohop_post(id);
+	}
 	if (get_pcvar_num(pc_debug) >= 2 && get_gametime() < g_dbgDuckUntil[id])
 	{
 		new Float:o[3], Float:vo[3], Float:v[3]; pev(id, pev_origin, o); pev(id, pev_view_ofs, vo); pev(id, pev_velocity, v);
@@ -1631,6 +1637,7 @@ bool:find_ladder_volume(id, Float:normal[3])
 autohop_pre(id, buttons)
 {
 	g_ahArmed[id] = false;
+	g_ahTrim[id] = false;
 	new flags = pev(id, pev_flags);
 	g_ahWasGround[id] = (flags & FL_ONGROUND_) != 0;
 	if (!(buttons & IN_JUMP_) || !(flags & FL_ONGROUND_)) return;
@@ -1644,23 +1651,46 @@ autohop_pre(id, buttons)
 		g_ahArmed[id] = true;                    // an automatic (held) jump
 	}
 
-	// optional: undo PM_PreventMegaBunnyJumping for this jump
-	new cap = get_pcvar_num(pc_ah_cap);
-	if (cap < 0) cap = (g_iGame == GAME_HL) ? 1 : 0;
-	if (!cap)
+	// No bunny-hop speed cap (default while autohop is on).
+	// PM_PreventMegaBunnyJumping doesn't scale by a ratio, it *sets* any speed
+	// above 1.7 x maxspeed to 0.65 x that limit, so it can't be pre-compensated.
+	// Instead keep the game from triggering it: trim the horizontal speed to
+	// just under the limit for this one pmove frame and add the trimmed part
+	// back in PostThink (anything pmove changed that frame is kept).
+	if (get_pcvar_num(pc_ah_cap) <= 0)
 	{
 		new Float:ms = Float:pev_float(id, pev_maxspeed);
 		new Float:sv = get_cvar_float("sv_maxspeed");
 		if (sv > 0.0 && (ms <= 0.0 || sv < ms)) ms = sv;
 		new Float:vel[3]; pev(id, pev_velocity, vel);
-		new Float:spd = vlen3(vel), Float:lim = BUNNYJUMP_FACTOR * ms;
+		new Float:lim = BUNNYJUMP_FACTOR * ms * 0.98;
+		new Float:spd = vlen3(vel);
 		if (ms > 0.0 && spd > lim)
 		{
-			new Float:f = 0.65 * lim / spd;         // what the game is about to apply
-			for (new i = 0; i < 3; i++) vel[i] /= f;
-			set_pev(id, pev_velocity, vel);
+			new Float:h = floatsqroot(vel[0]*vel[0] + vel[1]*vel[1]);
+			new Float:hz2 = lim*lim - vel[2]*vel[2];
+			new Float:hz = (hz2 > 0.0) ? floatsqroot(hz2) : 0.0;
+			if (h > 0.0 && hz < h)
+			{
+				new Float:k = hz / h;
+				g_ahTrimDelta[id][0] = vel[0] - vel[0] * k;
+				g_ahTrimDelta[id][1] = vel[1] - vel[1] * k;
+				vel[0] *= k; vel[1] *= k;
+				set_pev(id, pev_velocity, vel);
+				g_ahTrim[id] = true;
+			}
 		}
 	}
+}
+
+ahop_restore(id)
+{
+	if (!g_ahTrim[id]) return;
+	g_ahTrim[id] = false;
+	new Float:vel[3]; pev(id, pev_velocity, vel);
+	vel[0] += g_ahTrimDelta[id][0];
+	vel[1] += g_ahTrimDelta[id][1];
+	set_pev(id, pev_velocity, vel);
 }
 
 // The engine never sends a player their own server-side movement sounds
