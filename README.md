@@ -12,6 +12,7 @@ games removed. Each feature is ported from the Half-Life SDK (`pm_shared.c`,
 | **Flashlight** | Deathmatch Classic | HL's flashlight code is there, but there's no impulse 100 and no HEV suit |
 | **Long jump module** | Team Fortress Classic | `item_longjump` spawns but does nothing |
 | **HL map items** | Deathmatch Classic | HL weapons/ammo/items don't exist in DMC, so they vanish |
+| **Spectate** | DMC, Ricochet | DMC: `spectate` only works for HLTV proxies; Ricochet: `Observer_HandleButtons` starts with `return;` |
 | **Autohop** | Half-Life DM, DMC, TFC, Ricochet | `PM_Jump`: `if (oldbuttons & IN_JUMP) return; // don't pogo stick` |
 
 Every feature defaults to **auto**: it only switches on in the games that lack it, so the
@@ -83,6 +84,18 @@ default, and Half-Life DM gets only autohop.
   client doesn't predict the re-jump, so on high ping you'll see it start one round trip
   late.
 
+* **Spectate**: uses each game's **own** observer code instead of re-implementing it.
+  DMC still has Half-Life's observer (modes, `specmode`, `follownext`, the client's spectator
+  HUD), but its `spectate` command refuses anyone who isn't an HLTV proxy. The plugin
+  marks the caller as a proxy for that one command, so DMC's own `StartObserver` runs.
+  Jump cycles modes and attack goes to the next player (DMC's own handling); attack2 goes
+  to the previous player like current Half-Life; `spectate` again rejoins the game.
+  Ricochet's arena code decides who plays and who watches, but its observer button
+  handling was stubbed out, so the plugin maps Half-Life's buttons onto Ricochet's own
+  `ob_mode`/`ob_next`/`ob_prev` (jump = mode, attack = next, attack2 = previous).
+  In both games `spectate <player>` (or `spec <player>`) jumps straight to watching that
+  player through the game's own target cycling.
+
 All of it runs on the server. Jump, crouch, ladders and autohop are not client-predicted in
 games whose client code lacks them, so on high ping they react one round trip late.
 
@@ -104,6 +117,7 @@ standard Half-Life ones.
 | `rs_jump` `rs_duck` `rs_ladders` `rs_flashlight` `rs_longjump` `rs_hlitems` `rs_autohop` | -1 | -1 auto · 0 off · 1 force on |
 | `rs_autohop_speedcap` | 0 | 0 no bunny-hop speed cap while autohop is on · 1 keep HL's cap |
 | `rs_autohop_selfsound` | 1 | hopper hears their own auto-jump |
+| `rs_spectate` / `rs_spectate_announce` | -1 / 1 | spectate restoration (auto: DMC, Ricochet) · HL's "switched to spectator mode" notice |
 | `rs_hlitems_mixed` | 0 | 1 = also convert HL leftovers on maps that have the game's own items |
 | `rs_jump_height` | 45 | jump height in units |
 | `rs_jump_bhopcap` | 1 | HL bunny-hop speed cap |
@@ -123,10 +137,11 @@ standard Half-Life ones.
 
 * `rs_status`: what's active on this map (ladders found, items converted, ...).
 * `rs_flashlight_toggle <player>`: toggle someone's flashlight.
+* Players: `spectate [player]`, `spec [player]`.
 * `rs_ladder_test <x> <y> <z> <yaw>`: test textured-ladder detection at a point.
 * `tests/rs_movetest.sma`: a test-only fake-client driver (not for live servers).
 * With `rs_debug 1` (rcon access): `rs_inspect`, `rs_sim`, `rs_tp`, `rs_push`, `rs_givelj`,
-  `rs_testlj` drive and inspect bots for testing, plus a log line per event.
+  `rs_testlj`, `rs_clcmd` drive and inspect bots for testing, plus a log line per event.
 
 ## Building
 

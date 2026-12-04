@@ -8,7 +8,8 @@
  *   flashlight  DMC               (HL code present, no impulse 100 / no suit)
  *   longjump    TFC               (item_longjump spawns but does nothing)
  *   hlitems     DMC               (HL map weapons/ammo/items -> DMC equivalents)
- *   autohop     HLDM, DMC, TFC    (hold jump to bunny-hop, using the game's own jump)
+ *   autohop     HLDM, DMC, TFC, Ricochet (hold jump to bunny-hop, using the game's own jump)
+ *   spectate    DMC (spectate is HLTV-only), Ricochet (observer buttons stubbed out)
  *
  * Each feature is "auto" by default: it only switches on in the games that
  * lack it. Everything is done on the server with the engine's own hulls,
@@ -22,22 +23,22 @@
 #include <fakemeta>
 
 #define PLUGIN  "GoldSrc Restorations"
-#define VERSION "1.2.1"
+#define VERSION "1.3.0"
 #define AUTHOR  "AgitationSkeleton"
 
 enum { GAME_OTHER = 0, GAME_HL, GAME_TFC, GAME_DMC, GAME_RICO, GAME_SVEN };
-enum { F_JUMP = 0, F_DUCK, F_LADDER, F_FLASH, F_LJ, F_HLITEMS, F_AUTOHOP, F_COUNT };
+enum { F_JUMP = 0, F_DUCK, F_LADDER, F_FLASH, F_LJ, F_HLITEMS, F_AUTOHOP, F_SPEC, F_COUNT };
 
-new const FEAT_CVAR[F_COUNT][] = { "rs_jump", "rs_duck", "rs_ladders", "rs_flashlight", "rs_longjump", "rs_hlitems", "rs_autohop" };
+new const FEAT_CVAR[F_COUNT][] = { "rs_jump", "rs_duck", "rs_ladders", "rs_flashlight", "rs_longjump", "rs_hlitems", "rs_autohop", "rs_spectate" };
 // auto table: which games are missing which feature
 new const bool:AUTO_ON[6][F_COUNT] =
 {
-	{ false, false, false, false, false, false, false },   // other
-	{ false, false, false, false, false, false, true  },   // Half-Life DM (+ autohop)
-	{ false, false, false, false, true,  false, true  },   // TFC (+ autohop)
-	{ false, true,  true,  true,  false, true,  true  },   // DMC (+ HL map items, autohop)
-	{ true,  true,  false, false, false, false, true  },   // Ricochet (+ autohop)
-	{ false, false, false, false, false, false, false }    // Sven Co-op (all native)
+	{ false, false, false, false, false, false, false, false },   // other
+	{ false, false, false, false, false, false, true,  false },   // Half-Life DM (+ autohop)
+	{ false, false, false, false, true,  false, true,  false },   // TFC (+ autohop)
+	{ false, true,  true,  true,  false, true,  true,  true  },   // DMC (+ HL map items, autohop, spectate)
+	{ true,  true,  false, false, false, false, true,  true  },   // Ricochet (+ autohop, spectator controls)
+	{ false, false, false, false, false, false, false, false }    // Sven Co-op (all native)
 };
 
 // --- Half-Life constants (pm_shared.c / player.cpp) ---
@@ -50,7 +51,9 @@ new const bool:AUTO_ON[6][F_COUNT] =
 #define DUCK_MULT           0.333
 #define BUNNYJUMP_FACTOR    1.7
 
+#define IN_ATTACK_      (1<<0)
 #define IN_JUMP_        (1<<1)
+#define IN_ATTACK2_     (1<<11)
 #define IN_DUCK_        (1<<2)
 #define IN_FORWARD_     (1<<3)
 #define IN_BACK_        (1<<4)
@@ -98,7 +101,7 @@ new pc_lad_speed, pc_lad_jumpoff, pc_lad_textures, pc_lad_match;
 new pc_fl_drain, pc_fl_drain_time, pc_fl_charge_time, pc_fl_hud;
 new pc_lj_speed, pc_lj_height, pc_lj_punch, pc_lj_respawn, pc_lj_voice, pc_lj_keep;
 new pc_debug;
-new pc_ah_cap, pc_ah_sound, pc_hl_mixed;
+new pc_ah_cap, pc_ah_sound, pc_hl_mixed, pc_spec_announce;
 
 // --- state ---
 new g_iGame;
@@ -200,7 +203,8 @@ public plugin_precache()
 	pc_debug          = register_cvar("rs_debug",            "0");
 	pc_ah_cap         = register_cvar("rs_autohop_speedcap", "0");     // 0 no bunny-hop speed cap while autohop is on | 1 keep HL's cap
 	pc_ah_sound       = register_cvar("rs_autohop_selfsound","1");     // let the hopper hear their own auto-jumps
-	pc_hl_mixed       = register_cvar("rs_hlitems_mixed",    "0");     // 1 = also convert HL leftovers on maps that have the game's own items
+	pc_hl_mixed       = register_cvar("rs_hlitems_mixed",    "0");
+	pc_spec_announce  = register_cvar("rs_spectate_announce","1");     // HL's "<name> switched to spectator mode"     // 1 = also convert HL leftovers on maps that have the game's own items
 
 	new mod[32];
 	get_modname(mod, charsmax(mod));
@@ -253,12 +257,18 @@ public plugin_init()
 	g_iMaxPlayers   = get_maxplayers();
 
 	register_concmd("rs_status", "cmd_status", ADMIN_CVAR, "- show GoldSrc Restorations state");
+	if (g_on[F_SPEC])
+	{
+		register_clcmd("spectate", "cmd_spectate", 0, "[player] - spectate (again to rejoin in DMC)");
+		register_clcmd("spec", "cmd_spectate", 0, "[player] - spectate a player");
+	}
 	register_concmd("rs_ladder_test", "cmd_ladder_test", ADMIN_CVAR, "<x> <y> <z> <yaw> - test textured-ladder detection at a point");
 	register_concmd("rs_sim", "cmd_sim", ADMIN_RCON, "<#userid> <buttons> <seconds> - (rs_debug 1) add buttons to a player's commands");
 	register_concmd("rs_tp", "cmd_tp", ADMIN_RCON, "<#userid> <x> <y> <z> <yaw> - (rs_debug 1) teleport for testing");
 	register_concmd("rs_push", "cmd_push", ADMIN_RCON, "<#userid> <vx> <vy> <vz> - (rs_debug 1) set velocity for testing");
 	register_concmd("rs_givelj", "cmd_givelj", ADMIN_RCON, "<#userid> - (rs_debug 1) give the long jump module");
 	register_concmd("rs_testlj", "cmd_testlj", ADMIN_RCON, "<#userid> - (rs_debug 1) simulate a ducked jump to test the long jump");
+	register_concmd("rs_clcmd", "cmd_clcmd", ADMIN_RCON, "<#userid> <command> [arg] - (rs_debug 1) run a client command as that player");
 	register_concmd("rs_inspect", "cmd_inspect", ADMIN_RCON, "<#userid> - (debug) print movement state");
 	register_concmd("rs_flashlight_toggle", "cmd_fl_toggle", ADMIN_CVAR, "<#userid|name> - toggle a player's flashlight");
 }
@@ -298,6 +308,8 @@ load_config()
 			fputs(f, "rs_jump ^"-1^"^nrs_duck ^"-1^"^nrs_ladders ^"-1^"^nrs_flashlight ^"-1^"^nrs_longjump ^"-1^"^nrs_hlitems ^"-1^"^nrs_autohop ^"-1^"^n^n");
 			fputs(f, "rs_autohop_speedcap ^"0^"     // 0 = no bunny-hop speed cap while autohop is on | 1 = keep Half-Life's cap^n");
 			fputs(f, "rs_autohop_selfsound ^"1^"    // the hopper hears their own auto-jump sound^n");
+			fputs(f, "rs_spectate ^"-1^"            // DMC: restores 'spectate'; Ricochet: HL observer buttons + spectate <player>^n");
+			fputs(f, "rs_spectate_announce ^"1^"^n");
 			fputs(f, "rs_hlitems_mixed ^"0^"        // 1 = also convert HL leftovers on maps that have the game's own items^n");
 			fputs(f, "rs_ladder_textures ^"1^"     // climb ladder-textured walls on maps that lost their func_ladder^n");
 			fputs(f, "rs_jump_height ^"45^"^nrs_jump_bhopcap ^"1^"^nrs_jump_sound ^"1^"^n");
@@ -413,6 +425,9 @@ public fw_CmdStart(id, uc, seed)
 		set_uc(uc, UC_Impulse, 0);
 		if (is_playing(id)) flashlight_toggle(id);
 	}
+
+	if (g_on[F_SPEC] && pev(id, pev_iuser1) != 0)
+		spec_buttons(id, buttons);
 
 	if (!is_playing(id))
 	{
@@ -1729,4 +1744,159 @@ surface_step_name(id, out[], len)
 		switch (c) { case 'M': step = 1; case 'D': step = 2; case 'V': step = 3; case 'G': step = 4; case 'T': step = 5; case 'S': step = 6; }
 	}
 	copy(out, len, STEP_SND[step][random_num(0, 3)]);
+}
+
+// ======================================================================
+//  Spectate
+// ======================================================================
+// DMC keeps Half-Life's observer (StartObserver, modes, follownext, the
+// spectator HUD) but its "spectate" command only works for HLTV proxies
+// (FL_PROXY). The plugin flags the caller as a proxy for that one command
+// and lets DMC's own code run. Ricochet's arena code manages observers itself
+// but its Observer_HandleButtons is stubbed out, so HL's buttons are mapped
+// onto Ricochet's own ob_next / ob_prev / ob_mode commands.
+
+#define FL_PROXY_   (1<<20)
+#define OBS_ROAMING_ 3
+
+new bool:g_specProxy[33];
+new g_specWant[33];
+new Float:g_specNextInput[33];
+
+new bool:g_inSpecCmd;
+
+public cmd_spectate(id)
+{
+	if (!g_on[F_SPEC] || !is_client(id) || g_inSpecCmd) return PLUGIN_CONTINUE;
+	new arg[32];
+	read_argv(1, arg, charsmax(arg));
+	return spec_do(id, arg);
+}
+
+spec_do(id, const arg[])
+{
+	new target = 0;
+	if (arg[0])
+	{
+		target = cmd_target(id, arg, CMDTARGET_ALLOW_SELF);
+		if (!target || target == id) return PLUGIN_HANDLED;   // cmd_target already explained why
+	}
+
+	if (pev(id, pev_iuser1) != 0)
+	{
+		if (target) { spec_follow(id, target); return PLUGIN_HANDLED; }
+		if (g_iGame == GAME_DMC)
+		{
+			// leave spectator mode: DMC's Spawn() doesn't reset the observer fields
+			set_pev(id, pev_iuser1, 0);
+			set_pev(id, pev_iuser2, 0);
+			dllfunc(DLLFunc_Spawn, id);
+			return PLUGIN_HANDLED;
+		}
+		// Ricochet: the arena brings you back for your next round
+	}
+
+	if (g_iGame == GAME_DMC)
+	{
+		set_pev(id, pev_flags, pev(id, pev_flags) | FL_PROXY_);
+		g_specProxy[id] = true;
+	}
+	g_specWant[id] = target;
+	g_inSpecCmd = true;
+	engclient_cmd(id, "spectate");       // the game's own handler
+	g_inSpecCmd = false;
+	spec_after(id);
+	return PLUGIN_HANDLED;
+}
+
+spec_after(id)
+{
+	new bool:wasProxy = g_specProxy[id];
+	if (wasProxy)
+	{
+		set_pev(id, pev_flags, pev(id, pev_flags) & ~FL_PROXY_);
+		g_specProxy[id] = false;
+	}
+	if (pev(id, pev_iuser1) == 0) { g_specWant[id] = 0; return; }   // the game refused
+	if (wasProxy && get_pcvar_num(pc_spec_announce))
+	{
+		new name[32]; get_user_name(id, name, charsmax(name));
+		client_print(0, print_notify, "%s switched to spectator mode", name[0] ? name : "unconnected");
+	}
+	if (g_specWant[id]) spec_follow(id, g_specWant[id]);
+	g_specWant[id] = 0;
+}
+
+// step the game's own target cycling until it lands on the wanted player
+spec_follow(id, target)
+{
+	if (g_iGame == GAME_RICO && pev(id, pev_iuser1) == OBS_ROAMING_)
+		engclient_cmd(id, "ob_mode");                 // roaming has no target
+	for (new i = 0; i <= g_iMaxPlayers && pev(id, pev_iuser2) != target; i++)
+		engclient_cmd(id, g_iGame == GAME_RICO ? "ob_next" : "follownext");
+	if (pev(id, pev_iuser2) != target)
+		client_print(id, print_console, "[spectate] That player can't be watched right now.");
+}
+
+// the previous valid target before the current one (same rules as the games)
+spec_prev_target(id)
+{
+	new cur = pev(id, pev_iuser2);
+	if (cur < 1) cur = id;
+	for (new k = 1; k < g_iMaxPlayers; k++)
+	{
+		new c = cur - k;
+		while (c < 1) c += g_iMaxPlayers;
+		if (c == id || !is_client(c) || pev(c, pev_iuser1) != 0 || (pev(c, pev_effects) & 128)) continue;
+		return c;
+	}
+	return 0;
+}
+
+spec_buttons(id, buttons)
+{
+	new pressed = buttons & ~g_lastButtons[id];
+	if (!pressed) return;
+	new Float:now = get_gametime();
+	if (now < g_specNextInput[id]) return;
+
+	if (g_iGame == GAME_RICO)
+	{
+		// Half-Life: jump = mode, attack = next, attack2 = previous
+		if (pressed & IN_JUMP_)        { engclient_cmd(id, "ob_mode"); g_specNextInput[id] = now + 0.2; }
+		else if (pressed & IN_ATTACK_)
+		{
+			engclient_cmd(id, pev(id, pev_iuser1) == OBS_ROAMING_ ? "ob_mode" : "ob_next");
+			g_specNextInput[id] = now + 0.2;
+		}
+		else if (pressed & IN_ATTACK2_)
+		{
+			if (pev(id, pev_iuser1) == OBS_ROAMING_) engclient_cmd(id, "ob_mode");
+			engclient_cmd(id, "ob_prev");
+			g_specNextInput[id] = now + 0.2;
+		}
+	}
+	else if (g_iGame == GAME_DMC)
+	{
+		// DMC handles jump/attack itself; add HL's attack2 = previous player
+		if (pressed & IN_ATTACK2_)
+		{
+			new t = spec_prev_target(id);
+			if (t) spec_follow(id, t);
+			g_specNextInput[id] = now + 0.2;
+		}
+	}
+}
+
+public cmd_clcmd(id, level, cid)
+{
+	if (!cmd_access(id, level, cid, 3) || !get_pcvar_num(pc_debug)) return PLUGIN_HANDLED;
+	new a[32], c[32], x[32];
+	read_argv(1, a, charsmax(a)); read_argv(2, c, charsmax(c)); read_argv(3, x, charsmax(x));
+	new t = cmd_target(id, a, CMDTARGET_ALLOW_SELF);
+	if (!t) return PLUGIN_HANDLED;
+	if (equali(c, "spectate") || equali(c, "spec")) spec_do(t, x);
+	else if (x[0]) engclient_cmd(t, c, x); else engclient_cmd(t, c);
+	console_print(id, "[restorations] #%d ran %s %s -> iuser1=%d iuser2=%d solid=%d effects=%d deadflag=%d", t, c, x, pev(t, pev_iuser1), pev(t, pev_iuser2), pev(t, pev_solid), pev(t, pev_effects), pev(t, pev_deadflag));
+	return PLUGIN_HANDLED;
 }
